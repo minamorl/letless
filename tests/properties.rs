@@ -58,13 +58,16 @@ fn prop4_ancestor_expiry_kills_descendants() {
     let mut t = Tree::with_lifetime("root", 100);
     let mid = t.insert_child(&Path::root(), "mid", 2).unwrap();
     let leaf = t.insert_child(&mid, "leaf", 1000).unwrap();
+    let total_before = t.coverage().total;
     t.advance(2);
     assert!(t.get(&mid).is_err());
-    // The leaf is gone entirely: its path no longer addresses a living
-    // node, and the only enumerated hole is the destroyed ancestor
-    // (descendants are destroyed with it, not left as separate holes).
-    assert!(t.get(&leaf).is_err());
-    assert_eq!(t.holes(), vec![mid]);
+    // New skeleton semantics: expiry turns the ancestor AND all its
+    // descendants into holes, preserving structure. The leaf reports
+    // Hole at its own path, is enumerated by holes(), and the total
+    // node count does not shrink.
+    assert_eq!(t.get(&leaf), Err(Error::Hole { path: leaf.clone() }));
+    assert_eq!(t.holes(), vec![mid, leaf.clone()]);
+    assert_eq!(t.coverage().total, total_before);
     assert!(!t.is_alive(&leaf));
 }
 

@@ -18,8 +18,9 @@
 //!   sequence of child indices). A detached subtree is a complete value.
 //! - **Finite lifetime**: every node is born with a remaining lifetime in
 //!   generations. [`Tree::advance`] ticks the whole tree; a node whose
-//!   remaining lifetime reaches zero is destroyed together with all of its
-//!   descendants, leaving a hole. Extension is explicit ([`Tree::extend`])
+//!   remaining lifetime reaches zero becomes a hole together with all of
+//!   its descendants — values are destroyed but the structure remains as
+//!   a skeleton of holes. Extension is explicit ([`Tree::extend`])
 //!   and holes can never be revived.
 //! - **Moves**: [`Tree::detach`] cuts a subtree out as an independent
 //!   [`Tree`] and leaves a hole in its place (sibling indices do not
@@ -87,6 +88,79 @@ impl std::error::Error for Error {}
 
 /// Convenience result alias.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Error returned by [`Tree::adopt`]. It **always** carries the
+/// rejected subtree back to the caller, so a failed adoption never
+/// silently destroys the subtree: it can be recovered with
+/// [`AdoptError::into_subtree`] and retried elsewhere.
+///
+/// The two failure modes are deliberately distinguishable:
+///
+/// - [`AdoptError::Parent`] — the parent side failed. It holds the
+///   usual [`Error`], with a path that addresses a node in *this*
+///   tree (path resolution errors take precedence, then the
+///   parent-is-a-hole `DeadNode` check).
+/// - [`AdoptError::DeadSubtree`] — the subtree's own root is a hole.
+///   It carries no path, because a path into this tree would be
+///   meaningless for a defect of the subtree itself.
+#[derive(Debug)]
+pub enum AdoptError<V> {
+    /// The parent could not accept the subtree.
+    Parent {
+        /// Why the parent rejected the adoption.
+        error: Error,
+        /// The subtree, returned intact.
+        subtree: Tree<V>,
+    },
+    /// The subtree root is a hole; a hole cannot be adopted.
+    DeadSubtree {
+        /// The subtree, returned intact.
+        subtree: Tree<V>,
+    },
+}
+
+impl<V> AdoptError<V> {
+    /// Recovers the rejected subtree.
+    pub fn into_subtree(self) -> Tree<V> {
+        match self {
+            AdoptError::Parent { subtree, .. } => subtree,
+            AdoptError::DeadSubtree { subtree } => subtree,
+        }
+    }
+
+    /// The parent-side [`Error`], if this was a parent failure.
+    pub fn error(&self) -> Option<&Error> {
+        match self {
+            AdoptError::Parent { error, .. } => Some(error),
+            AdoptError::DeadSubtree { .. } => None,
+        }
+    }
+
+    /// Whether the failure was that the subtree root is a hole.
+    pub fn is_dead_subtree(&self) -> bool {
+        matches!(self, AdoptError::DeadSubtree { .. })
+    }
+}
+
+impl<V> fmt::Display for AdoptError<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AdoptError::Parent { error, .. } => write!(f, "adopt failed: {error}"),
+            AdoptError::DeadSubtree { .. } => {
+                write!(f, "adopt failed: subtree root is a hole")
+            }
+        }
+    }
+}
+
+impl<V: fmt::Debug> std::error::Error for AdoptError<V> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AdoptError::Parent { error, .. } => Some(error),
+            AdoptError::DeadSubtree { .. } => None,
+        }
+    }
+}
 
 /// A structural address into a [`Tree`]: a sequence of child indices from
 /// the root. The empty path addresses the root.
@@ -167,7 +241,11 @@ impl fmt::Display for Path {
 ///
 /// Internal state: an optional value (`None` means hole), a remaining
 /// lifetime in generations, and the child nodes. A hole always has no
-/// value, zero remaining lifetime and no children.
+/// value and zero remaining lifetime, but it may retain child structure:
+/// when a node expires, its whole subtree becomes a skeleton of holes
+/// (values destroyed, structure preserved), so descendants of a hole,
+/// if any, are always holes themselves. A hole created by `detach`
+/// has no children, because the subtree was moved out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node<V> {
     value: Option<V>,
@@ -207,28 +285,46 @@ impl<V> Node<V> {
         self.remaining
     }
 
-    /// The child nodes (empty for holes).
+    /// The child nodes. Holes left by expiry keep their child
+    /// structure (a skeleton of holes); holes left by `detach` have
+    /// no children.
     pub fn children(&self) -> &[Node<V>] {
         &self.children
     }
 
+    /// Turns this node and all of its descendants into holes,
+    /// preserving the child structure. Iterative (explicit stack).
     fn kill(&mut self) {
-        self.value = None;
-        self.remaining = 0;
-        self.children.clear();
+        let mut stack: Vec<&mut Node<V>> = vec![self];
+        while let Some(node) = stack.pop() {
+            node.value = None;
+            node.remaining = 0;
+            for child in node.children.iter_mut().rev() {
+                stack.push(child);
+            }
+        }
     }
 
+    /// Iterative advance with an explicit stack (no recursion, so
+    /// deep trees do not overflow the call stack).
     fn advance(&mut self, generations: u64) {
-        if generations == 0 || !self.is_alive() {
+        if generations == 0 {
             return;
         }
-        if generations >= self.remaining {
-            self.kill();
-            return;
-        }
-        self.remaining -= generations;
-        for child in &mut self.children {
-            child.advance(generations);
+        let mut stack: Vec<&mut Node<V>> = vec![self];
+        while let Some(node) = stack.pop() {
+            if !node.is_alive() {
+                // Invariant: descendants of a hole are holes already.
+                continue;
+            }
+            if generations >= node.remaining {
+                node.kill();
+                continue;
+            }
+            node.remaining -= generations;
+            for child in node.children.iter_mut().rev() {
+                stack.push(child);
+            }
         }
     }
 }
@@ -313,24 +409,44 @@ impl<V> Tree<V> {
         &self.root
     }
 
+    /// Path resolution rule (applies uniformly to every operation):
+    /// walk child indices one step at a time. If the next child
+    /// exists (alive or hole), step into it. If it does not exist
+    /// and the current node is a hole, the path went below a hole
+    /// whose subtree was moved away, so report that ancestor hole
+    /// (`Error::Hole` with the ancestor's own path). If it does not
+    /// exist and the current node is alive, the path simply leaves
+    /// the structure (`Error::OutOfBounds` with the requested path).
     fn node_at(&self, path: &Path) -> Result<&Node<V>> {
         let mut node = &self.root;
+        let mut prefix = Path::root();
         for &index in path.indices() {
-            node = node
-                .children
-                .get(index)
-                .ok_or_else(|| Error::OutOfBounds { path: path.clone() })?;
+            match node.children.get(index) {
+                Some(child) => {
+                    node = child;
+                    prefix = prefix.child(index);
+                }
+                None if !node.is_alive() => {
+                    return Err(Error::Hole { path: prefix });
+                }
+                None => {
+                    return Err(Error::OutOfBounds { path: path.clone() });
+                }
+            }
         }
         Ok(node)
     }
 
     fn node_at_mut(&mut self, path: &Path) -> Result<&mut Node<V>> {
+        // Resolve immutably first so the error follows the rule above
+        // exactly; the mutable walk below then cannot fail.
+        let _ = self.node_at(path)?;
         let mut node = &mut self.root;
         for &index in path.indices() {
             node = node
                 .children
                 .get_mut(index)
-                .ok_or(Error::OutOfBounds { path: path.clone() })?;
+                .expect("path resolved by node_at above");
         }
         Ok(node)
     }
@@ -410,8 +526,10 @@ impl<V> Tree<V> {
     /// Advances logical time by `generations` for the whole tree.
     ///
     /// Each living node's remaining lifetime decreases by `generations`;
-    /// a node whose remaining lifetime reaches zero is destroyed and
-    /// becomes a hole, and all of its descendants are destroyed with it.
+    /// a node whose remaining lifetime reaches zero becomes a hole, and
+    /// all of its descendants become holes with it (values destroyed,
+    /// structure preserved as a skeleton; `coverage().total` is
+    /// unchanged).
     pub fn advance(&mut self, generations: u64) {
         self.generation = self.generation.saturating_add(generations);
         self.root.advance(generations);
@@ -459,21 +577,36 @@ impl<V> Tree<V> {
     /// and returns the attached subtree root's new path.
     ///
     /// # Errors
-    /// [`Error::DeadNode`] if the parent is a hole or the subtree root is
-    /// a hole, [`Error::OutOfBounds`] if the parent path addresses no node.
-    pub fn adopt(&mut self, parent: &Path, subtree: Tree<V>) -> Result<Path> {
+    /// On any failure the subtree is returned to the caller inside
+    /// [`AdoptError`] (never silently dropped). Parent-side failures
+    /// are [`AdoptError::Parent`] holding the usual [`Error`] (path
+    /// resolution first, then `DeadNode` if the parent is a hole);
+    /// a subtree whose root is a hole is [`AdoptError::DeadSubtree`],
+    /// which carries no path into this tree.
+    pub fn adopt(
+        &mut self,
+        parent: &Path,
+        mut subtree: Tree<V>,
+    ) -> std::result::Result<Path, AdoptError<V>> {
         if !subtree.root.is_alive() {
-            return Err(Error::DeadNode { path: Path::root() });
+            return Err(AdoptError::DeadSubtree { subtree });
         }
-        let parent_node = self.node_at(parent)?;
+        let parent_node = match self.node_at(parent) {
+            Ok(node) => node,
+            Err(error) => return Err(AdoptError::Parent { error, subtree }),
+        };
         if !parent_node.is_alive() {
-            return Err(Error::DeadNode {
-                path: parent.clone(),
+            return Err(AdoptError::Parent {
+                error: Error::DeadNode {
+                    path: parent.clone(),
+                },
+                subtree,
             });
         }
         let index = parent_node.children.len();
-        let node = self.node_at_mut(parent)?;
-        node.children.push(subtree.root);
+        let node = self.node_at_mut(parent).expect("parent resolved above");
+        node.children
+            .push(std::mem::replace(&mut subtree.root, Node::hole()));
         Ok(parent.child(index))
     }
 
@@ -540,22 +673,432 @@ impl<V> Tree<V> {
     }
 }
 
-fn collect_holes<V>(node: &Node<V>, path: &Path, out: &mut Vec<Path>) {
-    if !node.is_alive() {
-        out.push(path.clone());
-        return;
+// ---------------------------------------------------------------------
+// Scraping layer: Shape (external tree form), ingest (natural
+// transformation into Tree), Tree::map, and Tree::audit (glue check
+// between two observations). See DESIGN.md, "Scraping layer".
+// ---------------------------------------------------------------------
+
+/// The shape of an external tree (e.g. an observed DOM) before it is
+/// ingested into a [`Tree`]. A plain data type: a value, a lifetime
+/// in generations, and child shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shape<V> {
+    /// The observed value at this node.
+    pub value: V,
+    /// Lifetime in generations to give the ingested node.
+    /// `0` ingests as a hole (and the whole subshape as a hole
+    /// skeleton; values are discarded).
+    pub lifetime: u64,
+    /// Child shapes, in order.
+    pub children: Vec<Shape<V>>,
+}
+
+impl<V> Shape<V> {
+    /// A leaf shape with [`DEFAULT_LIFETIME`].
+    pub fn leaf(value: V) -> Self {
+        Self::with_lifetime(value, DEFAULT_LIFETIME)
     }
-    for (i, child) in node.children.iter().enumerate() {
-        collect_holes(child, &path.child(i), out);
+
+    /// A leaf shape with an explicit lifetime.
+    pub fn with_lifetime(value: V, lifetime: u64) -> Self {
+        Self {
+            value,
+            lifetime,
+            children: Vec::new(),
+        }
+    }
+
+    /// A shape with children and an explicit lifetime.
+    pub fn node(value: V, lifetime: u64, children: Vec<Shape<V>>) -> Self {
+        Self {
+            value,
+            lifetime,
+            children,
+        }
+    }
+
+    /// Dismantles one shape node into its parts without recursive drop.
+    fn into_parts(self) -> (V, u64, Vec<Shape<V>>) {
+        let this = std::mem::ManuallyDrop::new(self);
+        let lifetime = this.lifetime;
+        // SAFETY: `this` is a ManuallyDrop, so the original Shape is
+        // never dropped. Each non-Copy field is ptr::read exactly
+        // once here and ownership is transferred to the caller; the
+        // fields are never used again through `this`.
+        let value = unsafe { std::ptr::read(&this.value) };
+        // SAFETY: same as above, for the `children` field.
+        let children = unsafe { std::ptr::read(&this.children) };
+        (value, lifetime, children)
+    }
+
+    /// Maps every value, preserving structure and lifetimes.
+    /// Iterative (explicit stack), so deep shapes are safe.
+    pub fn map<W>(self, mut f: impl FnMut(V) -> W) -> Shape<W> {
+        struct Frame<V, W> {
+            value: W,
+            lifetime: u64,
+            src: Vec<Shape<V>>, // reversed: pop() yields next child
+            built: Vec<Shape<W>>,
+        }
+        let (value, lifetime, children) = self.into_parts();
+        let mut stack: Vec<Frame<V, W>> = vec![Frame {
+            value: f(value),
+            lifetime,
+            src: children.into_iter().rev().collect(),
+            built: Vec::new(),
+        }];
+        loop {
+            let has_next = stack
+                .last()
+                .map(|frame| !frame.src.is_empty())
+                .unwrap_or(false);
+            if has_next {
+                let child = stack
+                    .last_mut()
+                    .expect("stack non-empty")
+                    .src
+                    .pop()
+                    .expect("checked non-empty");
+                let (cv, clt, cchildren) = child.into_parts();
+                stack.push(Frame {
+                    value: f(cv),
+                    lifetime: clt,
+                    src: cchildren.into_iter().rev().collect(),
+                    built: Vec::new(),
+                });
+            } else {
+                let frame = stack.pop().expect("stack non-empty");
+                let shape = Shape {
+                    value: frame.value,
+                    lifetime: frame.lifetime,
+                    children: frame.built,
+                };
+                match stack.last_mut() {
+                    Some(parent) => parent.built.push(shape),
+                    None => return shape,
+                }
+            }
+        }
+    }
+
+    /// The subshape at `path`, or `None` if the path leaves the shape.
+    pub fn subshape(&self, path: &Path) -> Option<&Shape<V>> {
+        let mut shape = self;
+        for &index in path.indices() {
+            shape = shape.children.get(index)?;
+        }
+        Some(shape)
     }
 }
 
+/// Iterative drop for shapes: dismantle with an explicit stack so
+/// dropping a very deep shape does not overflow the call stack.
+impl<V> Drop for Shape<V> {
+    fn drop(&mut self) {
+        let mut stack: Vec<Shape<V>> = std::mem::take(&mut self.children);
+        while let Some(mut shape) = stack.pop() {
+            stack.append(&mut shape.children);
+        }
+    }
+}
+
+impl<V> Tree<V> {
+    /// Ingests an external [`Shape`] into a `Tree`, consuming the
+    /// shape and preserving its structure and lifetimes — the
+    /// "natural transformation" from observed trees to letless trees.
+    ///
+    /// A node with lifetime `0` is ingested as a hole, and its whole
+    /// subshape becomes a hole skeleton (values discarded). The
+    /// result is an observation snapshot at generation 0.
+    /// Iterative (explicit stack), so deep shapes are safe.
+    pub fn ingest(shape: Shape<V>) -> Tree<V> {
+        struct Frame<V> {
+            value: Option<V>, // None for holes
+            remaining: u64,
+            dead: bool,
+            src: Vec<Shape<V>>, // reversed
+            built: Vec<Node<V>>,
+        }
+        let (value, lifetime, children) = shape.into_parts();
+        let dead = lifetime == 0;
+        let root_value = if dead {
+            drop(value);
+            None
+        } else {
+            Some(value)
+        };
+        let mut stack: Vec<Frame<V>> = vec![Frame {
+            value: root_value,
+            remaining: if dead { 0 } else { lifetime },
+            dead,
+            src: children.into_iter().rev().collect(),
+            built: Vec::new(),
+        }];
+        loop {
+            let has_next = stack
+                .last()
+                .map(|frame| !frame.src.is_empty())
+                .unwrap_or(false);
+            if has_next {
+                let (parent_dead, child) = {
+                    let top = stack.last_mut().expect("stack non-empty");
+                    (top.dead, top.src.pop().expect("checked non-empty"))
+                };
+                let (cv, clt, cchildren) = child.into_parts();
+                let cdead = parent_dead || clt == 0;
+                let cvalue = if cdead {
+                    drop(cv);
+                    None
+                } else {
+                    Some(cv)
+                };
+                stack.push(Frame {
+                    value: cvalue,
+                    remaining: if cdead { 0 } else { clt },
+                    dead: cdead,
+                    src: cchildren.into_iter().rev().collect(),
+                    built: Vec::new(),
+                });
+            } else {
+                let frame = stack.pop().expect("stack non-empty");
+                let node = Node {
+                    value: frame.value,
+                    remaining: frame.remaining,
+                    children: frame.built,
+                };
+                match stack.last_mut() {
+                    Some(parent) => parent.built.push(node),
+                    None => {
+                        return Tree {
+                            root: node,
+                            generation: 0,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Maps every living value, preserving structure, lifetimes and
+    /// the current generation. Holes stay holes (skeleton kept).
+    /// Iterative (explicit stack), so deep trees are safe.
+    pub fn map<W>(self, mut f: impl FnMut(V) -> W) -> Tree<W> {
+        struct Frame<V, W> {
+            value: Option<W>,
+            remaining: u64,
+            src: Vec<Node<V>>, // reversed
+            built: Vec<Node<W>>,
+        }
+        let mut this = self;
+        let generation = this.generation;
+        let root = std::mem::replace(&mut this.root, Node::hole());
+        let Node {
+            value,
+            remaining,
+            children,
+        } = root;
+        let mut stack: Vec<Frame<V, W>> = vec![Frame {
+            value: value.map(&mut f),
+            remaining,
+            src: children.into_iter().rev().collect(),
+            built: Vec::new(),
+        }];
+        loop {
+            let has_next = stack
+                .last()
+                .map(|frame| !frame.src.is_empty())
+                .unwrap_or(false);
+            if has_next {
+                let child = stack
+                    .last_mut()
+                    .expect("stack non-empty")
+                    .src
+                    .pop()
+                    .expect("checked non-empty");
+                let Node {
+                    value,
+                    remaining,
+                    children,
+                } = child;
+                stack.push(Frame {
+                    value: value.map(&mut f),
+                    remaining,
+                    src: children.into_iter().rev().collect(),
+                    built: Vec::new(),
+                });
+            } else {
+                let frame = stack.pop().expect("stack non-empty");
+                let node = Node {
+                    value: frame.value,
+                    remaining: frame.remaining,
+                    children: frame.built,
+                };
+                match stack.last_mut() {
+                    Some(parent) => parent.built.push(node),
+                    None => {
+                        return Tree {
+                            root: node,
+                            generation,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One mismatch found by [`Tree::audit`], reported at the root of
+/// the diverging region only (the inside of a subtree present on
+/// only one side is not enumerated).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditMismatch {
+    /// Both sides are alive at `path` but hold different values.
+    ValueDiffers {
+        /// Path of the differing node.
+        path: Path,
+    },
+    /// Alive in `self`, but a hole or absent in the other tree.
+    OnlyInSelf {
+        /// Path of the node (root of the missing region).
+        path: Path,
+    },
+    /// Alive in the other tree, but a hole or absent in `self`.
+    OnlyInOther {
+        /// Path of the node (root of the missing region).
+        path: Path,
+    },
+    /// Both sides are alive at `path` but have different child counts.
+    StructureDiffers {
+        /// Path of the node whose child counts differ.
+        path: Path,
+        /// Number of children in `self`.
+        self_children: usize,
+        /// Number of children in the other tree.
+        other_children: usize,
+    },
+}
+
+/// Result of [`Tree::audit`]: how many node pairs were compared,
+/// how many agreed, and the mismatches (each at a divergence root).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuditReport {
+    /// Number of node pairs visited in parallel.
+    pub compared: usize,
+    /// Number of visited pairs that agreed (both alive with equal
+    /// values, or both holes).
+    pub agreements: usize,
+    /// Mismatches, in depth-first order.
+    pub mismatches: Vec<AuditMismatch>,
+}
+
+impl AuditReport {
+    /// Whether no mismatches were found.
+    pub fn is_clean(&self) -> bool {
+        self.mismatches.is_empty()
+    }
+}
+
+impl<V: PartialEq> Tree<V> {
+    /// Audits this tree against another observation of (allegedly)
+    /// the same tree — e.g. one tree ingested from the DOM and one
+    /// from rendered pixels. The two trees are walked in parallel
+    /// by path; mismatches are reported only at the root of each
+    /// diverging region. Iterative (explicit stack).
+    pub fn audit(&self, other: &Tree<V>) -> AuditReport {
+        let mut report = AuditReport::default();
+        let mut stack: Vec<(Path, &Node<V>, &Node<V>)> =
+            vec![(Path::root(), &self.root, &other.root)];
+        while let Some((path, a, b)) = stack.pop() {
+            report.compared += 1;
+            match (a.is_alive(), b.is_alive()) {
+                (true, true) => {
+                    if a.value() == b.value() {
+                        report.agreements += 1;
+                    } else {
+                        report
+                            .mismatches
+                            .push(AuditMismatch::ValueDiffers { path: path.clone() });
+                    }
+                    let ac = a.children.len();
+                    let bc = b.children.len();
+                    if ac != bc {
+                        report.mismatches.push(AuditMismatch::StructureDiffers {
+                            path: path.clone(),
+                            self_children: ac,
+                            other_children: bc,
+                        });
+                        // Extra children are divergence roots too.
+                        for i in bc..ac {
+                            report.mismatches.push(AuditMismatch::OnlyInSelf {
+                                path: path.child(i),
+                            });
+                        }
+                        for i in ac..bc {
+                            report.mismatches.push(AuditMismatch::OnlyInOther {
+                                path: path.child(i),
+                            });
+                        }
+                    }
+                    let common = ac.min(bc);
+                    for i in (0..common).rev() {
+                        stack.push((path.child(i), &a.children[i], &b.children[i]));
+                    }
+                }
+                (true, false) => {
+                    report.mismatches.push(AuditMismatch::OnlyInSelf { path });
+                }
+                (false, true) => {
+                    report.mismatches.push(AuditMismatch::OnlyInOther { path });
+                }
+                (false, false) => {
+                    report.agreements += 1;
+                }
+            }
+        }
+        report
+    }
+}
+
+/// Iterative drop: dismantle the tree with an explicit stack so
+/// dropping a very deep tree does not overflow the call stack.
+/// (Node has no `Drop` of its own; `Tree` is the owned entry point.)
+impl<V> Drop for Tree<V> {
+    fn drop(&mut self) {
+        let mut stack: Vec<Node<V>> = std::mem::take(&mut self.root.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+            // `node` now has no children and drops shallowly.
+        }
+    }
+}
+
+/// Iterative (explicit stack) pre-order hole collection. Holes are
+/// traversed into as well: an expiry skeleton's descendants are all
+/// holes and are all enumerated.
+fn collect_holes<V>(node: &Node<V>, path: &Path, out: &mut Vec<Path>) {
+    let mut stack: Vec<(Path, &Node<V>)> = vec![(path.clone(), node)];
+    while let Some((p, n)) = stack.pop() {
+        if !n.is_alive() {
+            out.push(p.clone());
+        }
+        for (i, child) in n.children.iter().enumerate().rev() {
+            stack.push((p.child(i), child));
+        }
+    }
+}
+
+/// Iterative (explicit stack) node counting over the whole
+/// structure, including hole skeletons.
 fn count_nodes<V>(node: &Node<V>, total: &mut usize, alive: &mut usize) {
-    *total += 1;
-    if node.is_alive() {
-        *alive += 1;
-        for child in &node.children {
-            count_nodes(child, total, alive);
+    let mut stack: Vec<&Node<V>> = vec![node];
+    while let Some(n) = stack.pop() {
+        *total += 1;
+        if n.is_alive() {
+            *alive += 1;
+        }
+        for child in n.children.iter().rev() {
+            stack.push(child);
         }
     }
 }
@@ -595,11 +1138,13 @@ impl<'a, V> Iterator for HoleIter<'a, V> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some((path, node)) = self.stack.pop() {
-            if !node.is_alive() {
-                return Some(path);
-            }
+            // Push children before returning, so the skeleton below
+            // a hole is visited by later calls too.
             for (i, child) in node.children.iter().enumerate().rev() {
                 self.stack.push((path.child(i), child));
+            }
+            if !node.is_alive() {
+                return Some(path);
             }
         }
         None
@@ -666,8 +1211,11 @@ impl<'a, V> Cursor<'a, V> {
             });
         };
         let current = *self.path.indices().last().expect("non-root has last");
-        let target = current as isize + delta;
-        if target < 0 {
+        // Checked arithmetic via i128: extreme deltas (isize::MAX /
+        // isize::MIN) must yield OutOfBounds, never overflow/panic,
+        // and the cursor must not move on failure.
+        let target = current as i128 + delta as i128;
+        if target < 0 || target > usize::MAX as i128 {
             return Err(Error::OutOfBounds {
                 path: self.path.clone(),
             });
