@@ -327,6 +327,38 @@ impl<V> Node<V> {
             }
         }
     }
+
+    /// Dismantles one node into its parts without recursive drop.
+    /// Needed because `Node` has a `Drop` impl, so its fields cannot
+    /// be moved out directly (same technique as `Shape::into_parts`).
+    fn into_parts(self) -> (Option<V>, u64, Vec<Node<V>>) {
+        let this = std::mem::ManuallyDrop::new(self);
+        let remaining = this.remaining;
+        // SAFETY: `this` is a ManuallyDrop, so the original Node is
+        // never dropped. Each non-Copy field is ptr::read exactly
+        // once here and ownership is transferred to the caller; the
+        // fields are never used again through `this`.
+        let value = unsafe { std::ptr::read(&this.value) };
+        // SAFETY: same as above, for the `children` field.
+        let children = unsafe { std::ptr::read(&this.children) };
+        (value, remaining, children)
+    }
+}
+
+/// Iterative drop for nodes: dismantle the subtree with an explicit
+/// stack so dropping a very deep node does not overflow the call
+/// stack. This covers *every* drop path of a `Node` — not only drops
+/// that go through `Tree` (e.g. a deep subtree held in a local during
+/// `Tree::map`, or the unwinding drop of partially built structures
+/// after a panic in a `map` closure).
+impl<V> Drop for Node<V> {
+    fn drop(&mut self) {
+        let mut stack: Vec<Node<V>> = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+            // `node` now has no children and drops shallowly.
+        }
+    }
 }
 
 /// Coverage report for a [`Tree`]: the tree analogue of mica's
@@ -583,6 +615,13 @@ impl<V> Tree<V> {
     /// resolution first, then `DeadNode` if the parent is a hole);
     /// a subtree whose root is a hole is [`AdoptError::DeadSubtree`],
     /// which carries no path into this tree.
+    ///
+    /// Precedence (fixed, by design): the subtree check comes
+    /// *first*. If the subtree's root is a hole, the result is
+    /// [`AdoptError::DeadSubtree`] even when the parent side is also
+    /// invalid (unresolvable path or hole parent) — the parent is
+    /// not examined at all in that case. Only for a living subtree
+    /// are parent-side failures reported as [`AdoptError::Parent`].
     pub fn adopt(
         &mut self,
         parent: &Path,
@@ -893,11 +932,7 @@ impl<V> Tree<V> {
         let mut this = self;
         let generation = this.generation;
         let root = std::mem::replace(&mut this.root, Node::hole());
-        let Node {
-            value,
-            remaining,
-            children,
-        } = root;
+        let (value, remaining, children) = root.into_parts();
         let mut stack: Vec<Frame<V, W>> = vec![Frame {
             value: value.map(&mut f),
             remaining,
@@ -916,11 +951,7 @@ impl<V> Tree<V> {
                     .src
                     .pop()
                     .expect("checked non-empty");
-                let Node {
-                    value,
-                    remaining,
-                    children,
-                } = child;
+                let (value, remaining, children) = child.into_parts();
                 stack.push(Frame {
                     value: value.map(&mut f),
                     remaining,
@@ -968,7 +999,11 @@ pub enum AuditMismatch {
         /// Path of the node (root of the missing region).
         path: Path,
     },
-    /// Both sides are alive at `path` but have different child counts.
+    /// Both sides are alive at `path`, or both sides are holes at
+    /// `path` (hole skeletons are compared structurally too), but
+    /// they have different child counts. Extra children that are
+    /// holes are reported only by this variant, never by
+    /// `OnlyInSelf` / `OnlyInOther` (those require a living node).
     StructureDiffers {
         /// Path of the node whose child counts differ.
         path: Path,
@@ -1005,6 +1040,15 @@ impl<V: PartialEq> Tree<V> {
     /// from rendered pixels. The two trees are walked in parallel
     /// by path; mismatches are reported only at the root of each
     /// diverging region. Iterative (explicit stack).
+    ///
+    /// When both sides are holes at a path, the hole skeletons below
+    /// it are still compared structurally: differing child counts
+    /// there are reported as
+    /// [`AuditMismatch::StructureDiffers`]. Extra children are
+    /// reported as [`AuditMismatch::OnlyInSelf`] /
+    /// [`AuditMismatch::OnlyInOther`] only when the extra child is
+    /// alive on that side; extra hole children are covered by
+    /// `StructureDiffers` alone.
     pub fn audit(&self, other: &Tree<V>) -> AuditReport {
         let mut report = AuditReport::default();
         let mut stack: Vec<(Path, &Node<V>, &Node<V>)> =
@@ -1028,16 +1072,24 @@ impl<V: PartialEq> Tree<V> {
                             self_children: ac,
                             other_children: bc,
                         });
-                        // Extra children are divergence roots too.
+                        // Extra children are divergence roots too —
+                        // but only living ones: `OnlyIn*` requires the
+                        // node to be alive on that side. Extra hole
+                        // children are reported by `StructureDiffers`
+                        // alone.
                         for i in bc..ac {
-                            report.mismatches.push(AuditMismatch::OnlyInSelf {
-                                path: path.child(i),
-                            });
+                            if a.children[i].is_alive() {
+                                report.mismatches.push(AuditMismatch::OnlyInSelf {
+                                    path: path.child(i),
+                                });
+                            }
                         }
                         for i in ac..bc {
-                            report.mismatches.push(AuditMismatch::OnlyInOther {
-                                path: path.child(i),
-                            });
+                            if b.children[i].is_alive() {
+                                report.mismatches.push(AuditMismatch::OnlyInOther {
+                                    path: path.child(i),
+                                });
+                            }
                         }
                     }
                     let common = ac.min(bc);
@@ -1052,7 +1104,30 @@ impl<V: PartialEq> Tree<V> {
                     report.mismatches.push(AuditMismatch::OnlyInOther { path });
                 }
                 (false, false) => {
-                    report.agreements += 1;
+                    // Both holes: the values agree (both absent), but
+                    // hole skeletons are still compared structurally:
+                    // descend into the skeletons and report differing
+                    // child counts as `StructureDiffers`, so two
+                    // observations whose total node counts differ
+                    // inside a hole region are never reported clean.
+                    let ac = a.children.len();
+                    let bc = b.children.len();
+                    if ac != bc {
+                        report.mismatches.push(AuditMismatch::StructureDiffers {
+                            path: path.clone(),
+                            self_children: ac,
+                            other_children: bc,
+                        });
+                        // Extra children are necessarily holes (hole
+                        // invariant), so they get no `OnlyIn*`
+                        // entries: `OnlyIn*` requires a living node.
+                    } else {
+                        report.agreements += 1;
+                    }
+                    let common = ac.min(bc);
+                    for i in (0..common).rev() {
+                        stack.push((path.child(i), &a.children[i], &b.children[i]));
+                    }
                 }
             }
         }
@@ -1062,7 +1137,9 @@ impl<V: PartialEq> Tree<V> {
 
 /// Iterative drop: dismantle the tree with an explicit stack so
 /// dropping a very deep tree does not overflow the call stack.
-/// (Node has no `Drop` of its own; `Tree` is the owned entry point.)
+/// (`Node` also has its own iterative `Drop`, which covers drop
+/// paths that do not go through `Tree`; this impl keeps the
+/// `Tree`-level dismantling explicit as well.)
 impl<V> Drop for Tree<V> {
     fn drop(&mut self) {
         let mut stack: Vec<Node<V>> = std::mem::take(&mut self.root.children);
@@ -1204,6 +1281,17 @@ impl<'a, V> Cursor<'a, V> {
     /// Moves sideways by `delta` siblings (negative = left).
     /// Fails with [`Error::OutOfBounds`] at the root or when the target
     /// sibling does not exist; the cursor does not move on failure.
+    ///
+    /// Failure normalization: *every* `across` failure — whatever the
+    /// underlying reason (target index out of range, or the target
+    /// path resolving through a hole skeleton, which would otherwise
+    /// surface as [`Error::Hole`]) — is reported as
+    /// [`Error::OutOfBounds`] carrying the target sibling's path.
+    /// The error kind therefore never depends on the direction of
+    /// the move or on whether an ancestor is a hole. (At the root,
+    /// or when the target index cannot even be represented, the
+    /// error carries the cursor's current path instead, since no
+    /// target path exists.)
     pub fn across(&mut self, delta: isize) -> Result<()> {
         let Some(parent) = self.path.parent() else {
             return Err(Error::OutOfBounds {
@@ -1221,9 +1309,15 @@ impl<'a, V> Cursor<'a, V> {
             });
         }
         let next = parent.child(target as usize);
-        let _ = self.tree.node_at(&next)?;
-        self.path = next;
-        Ok(())
+        // Normalize any resolution failure (including `Error::Hole`
+        // from a hole skeleton) to `OutOfBounds` at the target path.
+        match self.tree.node_at(&next) {
+            Ok(_) => {
+                self.path = next;
+                Ok(())
+            }
+            Err(_) => Err(Error::OutOfBounds { path: next }),
+        }
     }
 
     /// Moves directly to the root.

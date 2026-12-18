@@ -77,6 +77,18 @@ addresses — but its object is a **tree** rather than a sheaf over a cube.
   uses checked arithmetic (via `i128`): extreme deltas such as
   `isize::MAX` / `isize::MIN` fail with `OutOfBounds` and do not move
   the cursor, in both debug and release builds.
+- **`Cursor::across` failures are normalized (v0.2.1).** Whatever
+  the underlying reason, a failed `across` is reported as
+  `Error::OutOfBounds { path: <target sibling path> }` and the
+  cursor does not move. In particular, a target that resolves
+  through a hole skeleton — which the path resolution rule would
+  otherwise report as `Error::Hole` — is normalized to
+  `OutOfBounds` at the target, so the error kind never depends on
+  the direction of the move (+1 vs −1). (At the root, or when the
+  target index cannot be represented, the error carries the
+  cursor's current path, since no target path exists.) This
+  normalization is specific to `across`; other path-based
+  operations keep the path resolution rule above.
 - **Detached trees restart their clock.** A tree returned by `detach`
   has `generation() == 0`; its nodes keep their remaining lifetimes.
   `adopt` preserves the subtree's remaining lifetimes unchanged.
@@ -90,6 +102,13 @@ addresses — but its object is a **tree** rather than a sheaf over a cube.
   no path (a path into this tree would be meaningless for a defect
   of the subtree itself). `AdoptError` implements `Display` and
   `std::error::Error`. The crate version is 0.2.0 for this change.
+  **Precedence (fixed, v0.2.1 documented):** the subtree check
+  comes first — if the subtree's root is a hole, the result is
+  `DeadSubtree` even when the parent side is also invalid
+  (unresolvable path or hole parent); the parent is not examined
+  in that case. Parent-side failures (`Parent`) are reported only
+  for a living subtree. This precedence is deliberate and must not
+  be reordered silently.
 - **Errors are distinguished by meaning.** `Hole` (addressed a hole),
   `OutOfBounds` (addressed nothing / illegal move), `DeadNode`
   (operation requires a living node). `Error` is hand-written
@@ -126,9 +145,16 @@ observations are audited against earlier ones.
   one side is not enumerated): `ValueDiffers { path }` (both alive,
   values differ), `OnlyInSelf { path }` / `OnlyInOther { path }`
   (alive on one side, hole or absent on the other), and
-  `StructureDiffers { path, self_children, other_children }` (both
-  alive, child counts differ; the extra children's roots also get
-  `OnlyIn*` entries). `AuditReport { compared, agreements,
+  `StructureDiffers { path, self_children, other_children }`
+  (child counts differ where both sides are alive, **or both
+  sides are holes** — v0.2.1: hole skeletons are compared
+  structurally too, descending into regions where both sides are
+  holes, so two observations whose total node counts differ
+  inside a hole skeleton are never reported clean). Extra
+  children get `OnlyIn*` entries **only when the extra child is
+  alive on that side** (v0.2.1); extra hole children are reported
+  by `StructureDiffers` alone, since `OnlyIn*` requires "alive on
+  one side" by definition. `AuditReport { compared, agreements,
   mismatches }` provides `is_clean()`.
 - **Snapshot semantics.** A `Tree` obtained by `ingest` is an
   observation snapshot. Staleness of values is expressed in
@@ -143,13 +169,19 @@ observations are audited against earlier ones.
 Internal traversals are iterative, with explicit stacks, rather
 than recursive: `advance` (including death propagation),
 `coverage` / `holes` aggregation, `ingest`, `Tree::map`,
-`Tree::audit`, `Shape::map`, and the `Drop` impls of `Tree` and
-`Shape`. A test ingests a 100,000-deep chain and runs advance,
-coverage, map, audit and drop over it. The one place `unsafe` is
-used is `Shape::into_parts` (a `ManuallyDrop` + `ptr::read`
+`Tree::audit`, `Shape::map`, and the `Drop` impls of `Tree`,
+`Shape` and — since v0.2.1 — `Node` itself. Putting iterative
+drop on `Node` (not only on the `Tree` entry point) covers every
+drop path: e.g. when a `Tree::map` closure panics on a
+100,000-deep tree, unwinding drops partially built structures
+and `Node`s held in locals, and those drops are iterative too,
+so the panic can be caught with `catch_unwind` instead of
+aborting with a stack overflow in a recursive drop. A test
+covers exactly that. `unsafe` is used in `Shape::into_parts`
+and `Node::into_parts` (a `ManuallyDrop` + `ptr::read`
 dismantling of one node, with a SAFETY comment), needed because
-`Shape` has a `Drop` impl and its fields cannot be moved out
-directly.
+`Shape` / `Node` have `Drop` impls and their fields cannot be
+moved out directly.
 
 Known limitation: `Clone` (derived) for `Tree` / `Node` / `Shape`
 is still recursive, as is the derived `PartialEq` / `Debug`; cloning
