@@ -56,6 +56,8 @@
 
 use std::fmt;
 
+pub mod obj;
+
 /// Default remaining lifetime (in generations) for newly created nodes.
 pub const DEFAULT_LIFETIME: u64 = 64;
 
@@ -292,6 +294,18 @@ impl<V> Node<V> {
         &self.children
     }
 
+    /// Crate-internal mutable access to the child list, for
+    /// extension modules (e.g. `obj`) that enforce additional node
+    /// discipline on top of the core tree.
+    pub(crate) fn children_mut(&mut self) -> &mut [Node<V>] {
+        &mut self.children
+    }
+
+    /// Crate-internal alias of `kill` for extension modules.
+    pub(crate) fn kill_subtree(&mut self) {
+        self.kill();
+    }
+
     /// Turns this node and all of its descendants into holes,
     /// preserving the child structure. Iterative (explicit stack).
     fn kill(&mut self) {
@@ -439,6 +453,12 @@ impl<V> Tree<V> {
     /// The root node (structural access).
     pub fn root_node(&self) -> &Node<V> {
         &self.root
+    }
+
+    /// Crate-internal mutable access to the root node, for
+    /// extension modules (e.g. `obj`).
+    pub(crate) fn root_mut(&mut self) -> &mut Node<V> {
+        &mut self.root
     }
 
     /// Path resolution rule (applies uniformly to every operation):
